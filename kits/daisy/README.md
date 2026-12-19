@@ -14,20 +14,23 @@ The demo requires a Mobile IO device acessible from the computer running the dem
 If you are assembling Daisy, you can follow the assembly instructions found at:
 http://docs.hebi.us/resources/kits/assyInstructions/X-Series_Hexapod.pdf
 
-Gains, control parameters, and kinematic information are all set automatically in the demo code. If you want to view or change these parameters you can refer to the files below.  
+Gains, control parameters, and kinematic information come from the files below. If you want to view or change these parameters, edit them there.
+- Daisy's family, module names, feedback rate and gait parameters are in [daisy.cfg.yaml](resources/daisy.cfg.yaml).
 - Actuator gains can be found in [gains18.xml](resources/gains18.xml).
 - The HRDF files that define the kinematics of the robot can be found in the [resources/](resources/) folder.
 
 ## Running
 
-Simply run the `daisy.py` file. You can run this in a terminal by executing
+From the root of this repository, run the demo as a module, with Daisy's config:
 ```sh
-python3 daisy.py
+python3 -m kits.daisy.daisy daisy.cfg.yaml
 ```
+
+The config is a path, or a file name in [resources](resources). [daisy.cfg.yaml](resources/daisy.cfg.yaml) gives Daisy's family, module names, gains and gait parameters.
 
 **Only Python 3 is supported.** Python 2 has been discontinued. Please upgrade to run this demo!
 
-**Note:** By default, the demo will look for a Mobile IO device with family `HEBI` and name `Mobile IO`. You can change the family and name with `--mobile-io-family` and `--mobile-io-name`.
+**Note:** By default, the demo will look for a Mobile IO device in Daisy's family (`Daisy`) named `mobileIO`. You can change the family and name with `--mobile-io-family` and `--mobile-io-name`.
 
 ## Coordinate frame convention
 
@@ -39,7 +42,7 @@ python3 daisy.py
 
 ## Controls
 
-The demo provides default mappings for the Mobile IO app. You can modify them, if needed, by editing the `components/configuration.py` file directly.
+On startup the Mobile IO shows [layout/daisy_startup.json](layout/daisy_startup.json), and Daisy doesn't move until you press **Stand Up**; **Quit** there ends the demo without moving. Daisy then stands up, and the Mobile IO switches to the driving layout in [layout/daisy.json](layout/daisy.json). To change the controls, edit those files and the channel numbers at the top of [components/joystick_interface.py](components/joystick_interface.py).
 
 ### Mobile IO
 
@@ -47,8 +50,8 @@ The demo provides default mappings for the Mobile IO app. You can modify them, i
 | ----------------- | ----------------- | ----------- |
 | Right Joystick (`A8` and `A7`)  | Base X-Y Velocity (forward/back, left/right) |  |
 | Left Joystick (`A1`) | Base Theta Velocity (turning) |  |
-| Slider (`A3`) | Chassis Z Velocity (body height up and down) |  | 
-| Button (`B1`) | Toggle Stance Mode / Step Mode | When in stance mode the robot chassis will shift around due to the joystick velocity commands, but the feet will not move. The button is blue when in stance mode. |
+| Slider (`A4`) | Chassis Z Velocity (body height up and down) |  | 
+| Button (`B1`) | Toggle Stance Mode / Step Mode | When in stance mode the robot chassis will shift around due to the joystick velocity commands, but the feet will not move. The button is highlighted when in stance mode. |
 | Button (`B8`) | Exit the demo. | The border of the the HEBI Mobile I/O app will no longer be highlighted green after exiting. |
 
 ![Controller Image](resources/images/controller.png)

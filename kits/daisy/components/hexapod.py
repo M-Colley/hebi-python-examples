@@ -6,10 +6,12 @@ from math import atan2, pi, sin
 from numpy import float32, float64, nan, sign
 from numpy.linalg import det, norm, svd
 from time import sleep, time
-from util.math_utils import quat2rot
+from kits.common.gains import load_gains
+from kits.common.state_machine import wait_for
+from kits.common.utils import rotation_from_wxyz
 
 import hebi
-from .joystick_interface import register_hexapod_event_handlers
+from .joystick_interface import register_hexapod_event_handlers, wait_for_stand_up
 from .leg import Leg
 
 step_first_legs = (0, 3, 4)
@@ -17,74 +19,25 @@ step_first_legs = (0, 3, 4)
 is_main_thread_active = lambda: threading.main_thread().is_alive()
 
 
-def retry_on_error(func, on_error_func=None, sleep_time=0.1):
-    """Call the input function until it succeeds, sleeping on failure by the
-    specified amount."""
-    if not callable(func):
-        raise TypeError()
-    while True:
-        try:
-            ret = func()
-            return ret
-        except:
-            if on_error_func is not None:
-                on_error_func()
-            sleep(sleep_time)
-
-
 def create_group(config):
-    """Used by :class:`Hexapod` to create the group to interface with modules.
+    """Used by :class:`Hexapod` to create the group to interface with modules: waits until every one of Daisy's modules is found.
 
     :param config:     The runtime configuration
     """
-    imitation = config.is_imitation
-
-    if imitation:
-        num_modules = len(config.module_names)
+    names = config.module_names
+    if config.is_imitation:
         from hebi.util import create_imitation_group
-        return create_imitation_group(num_modules)
-    else:
-        names = config.module_names
-        families = [config.family]
-        lookup = hebi.Lookup()
+        return create_imitation_group(len(names))
 
-        def connect():
-            group = lookup.get_group_from_names(families, names)
-            if group is None:
-                print('Cannot find hexapod on network...')
-                raise RuntimeError()
-            elif group.size != len(names):
-                raise RuntimeError()
-            return group
+    lookup = hebi.Lookup()
 
-        # Let the lookup object discover modules, before trying to connect
-        sleep(2.0)
-        return retry_on_error(connect)
+    def find():
+        group = lookup.get_group_from_names([config.family], names)
+        return group if group is not None and group.size == len(names) else None
 
-
-def load_gains(hexapod):
-    group = hexapod.group
-
-    # Bail out if group is imitation
-    if hexapod.config.is_imitation:
-        return
-
-    gains_command = hebi.GroupCommand(group.size)
-    sleep(0.1)
-
-    import os
-    gains_xml = os.path.join(hexapod.config.resources_directory, 'gains18.xml')
-
-    try:
-        gains_command.read_gains(gains_xml)
-    except Exception as e:
-        print(f'Warning - Could not load gains: {e}')
-        return
-
-    # Send gains multiple times
-    for i in range(3):
-        group.send_command(gains_command)
-        sleep(0.1)
+    # Let the lookup object discover modules, before trying to connect
+    sleep(2.0)
+    return wait_for(find, f"Daisy's modules in family {config.family}", period=0.1)
 
 
 _active_legs = [
@@ -149,12 +102,10 @@ class Hexapod:
         down = np.array([0.0, 0.0, -1.0], dtype=float32)
         avg_gravity = np.zeros(3, dtype=float32)
 
-        rot_matrix = np.identity(3, dtype=float64)
-
         for leg in self._legs:
             orientation = leg._feedback_view.orientation[0]
 
-            local_gravity = leg.kinematics.base_frame[0:3, 0:3] @ quat2rot(orientation, rot_matrix).T @ down
+            local_gravity = leg.kinematics.base_frame[0:3, 0:3] @ rotation_from_wxyz(orientation).T @ down
 
             if np.isfinite(local_gravity).all():
                 avg_gravity += local_gravity
@@ -169,6 +120,10 @@ class Hexapod:
         if not is_main_thread_active() or self._quit_flag:
             return False
         return True
+
+    def _waiting_to_stand_up(self):
+        with self._state_lock:
+            return self._should_continue()
 
     def _on_stop(self):
         for entry in self._on_stop_callbacks:
@@ -203,8 +158,6 @@ class Hexapod:
 
         # Note: It is very unclear what the C++ code is doing in the `first_run` block here.
         # It appears that the intention is that `startup_trajectory` uses the initial state of the trajectory from the leg's `step` variable
-        #start_time = time()
-        #get_relative_time = lambda: time() - start_time
 
         num_joints = Leg.joint_count
         times = [0.0, startup_seconds * 0.25, startup_seconds * 0.5, startup_seconds * 0.75, startup_seconds]
@@ -239,9 +192,6 @@ class Hexapod:
 
     def _soft_startup(self, first_run, startup_seconds):
         group = self._group
-        group_feedback = self._group_feedback
-        group_command = self._group_command
-
         startup_trajectories = self._startup_trajectories
 
         group.send_feedback_request()
@@ -272,11 +222,6 @@ class Hexapod:
                 break
 
     def _spin_once(self):
-        group = self._group
-        group_feedback = self._group_feedback
-        group_command = self._group_command
-
-        start_time = self._start_time
         self._wait_for_feedback()
 
         foot_forces = self._foot_forces
@@ -310,6 +255,13 @@ class Hexapod:
         # TODO: This seems strange. See if it should be increased/decreased.
         startup_seconds = 4.5
         self._startup_trajectories = [None] * 6
+
+        # Nothing moves until the operator asks Daisy to stand up
+        if not wait_for_stand_up(self._mobile_io, self._waiting_to_stand_up):
+            print('Quit before standing up')
+            self._mobile_io.resetUI()
+            self._on_stop()
+            return
 
         while True:
             self._soft_startup(first_run, startup_seconds)
@@ -403,16 +355,10 @@ class Hexapod:
 
             setup_controller = self._config.setup_controller
 
-            while True:
-                try:
-                    mio = setup_controller()
-                    if mio is not None:
-                        self._mobile_io = mio
-                        break
-                except:
-                    pass
+            self._mobile_io = setup_controller()  # waits until the Mobile IO is found
 
-            load_gains(self)
+            if not config.is_imitation:
+                load_gains(group, config.gains_file)
 
             from threading import Condition, Lock, Thread
             start_condition = Condition(Lock())

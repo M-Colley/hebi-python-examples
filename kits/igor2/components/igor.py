@@ -4,12 +4,16 @@ from numpy import matlib
 from .arm import Arm
 from .chassis import Chassis
 from .leg import Leg
-from .joystick_interface import register_igor_event_handlers
+from .joystick_interface import (
+    I_TERM_AXIS, IDLE_LAYOUT_FILE, RUN_LAYOUT_FILE, SOFT_SHUTDOWN_BUTTON, START_BUTTON, register_igor_event_handlers,
+)
 from .configuration import Igor2Config
 
 from math import atan2, degrees, radians
 from time import sleep, time
-from util import math_utils
+from kits.common.utils import roll_pitch_yaw, rotation_from_wxyz, rotation_x, rotation_y
+
+from kits.common.mobile_io import send_layout_until_acked
 
 import hebi
 import sys
@@ -172,7 +176,6 @@ class Igor(object):
         np.copyto(self._imu_frames[9], self._left_arm._current_fk[5])
         np.copyto(self._imu_frames[13], self._right_arm._current_fk[5])
 
-        q_rot = np.empty((3, 3), dtype=np.float64)
         imu_rotation = np.empty((3, 3), dtype=np.float64)
         pose_tmp = self._pose_tmp
         quaternion_tmp = self._quaternion_tmp
@@ -196,19 +199,14 @@ class Igor(object):
             # for some reason. If no data was received, write nans in the current
             # column of the roll-pitch-yaw matrix
             np.copyto(quaternion_tmp, orientation[i, 0:4])
-            if math_utils.any_nan(quaternion_tmp):
+            if np.isnan(quaternion_tmp).any():
                 self._rpy[0:3, i] = np.nan
             else:
-                # `quat2rot` is a helper function which
-                # converts a quaternion vector into a 3x3 rotation matrix
-                math_utils.quat2rot(quaternion_tmp, q_rot)
                 # Apply module's orientation (rotation transform) to the module's
                 # Rotation matrix transpose is same as inverse,
-                # since `q_rot` is an SO(3) matrix
-                q_rot = q_rot @ imu_rotation.T
-                # `rot2ea` is a helper function which
-                # converts a 3x3 rotation matrix into a roll-pitch-yaw Euler angle vector
-                math_utils.rot2ea(q_rot, self._rpy[0:3, i])
+                # since it is an SO(3) matrix
+                q_rot = rotation_from_wxyz(quaternion_tmp) @ imu_rotation.T
+                roll_pitch_yaw(q_rot, self._rpy[0:3, i])
 
         # TODO: document this
         self._pose_gyros_mean = np.nanmean(self._pose_gyros[:, self._imu_modules], axis=1)
@@ -223,9 +221,9 @@ class Igor(object):
         pitch_angle = np.nanmean(self._rpy[1, imu_modules])
 
         # Update roll transform (rotation matrix)
-        math_utils.rotate_x(roll_angle, output=self._roll_rot)
+        rotation_x(roll_angle, output=self._roll_rot)
         # Update pitch transform (rotation matrix)
-        math_utils.rotate_y(pitch_angle, output=self._pitch_rot)
+        rotation_y(pitch_angle, output=self._pitch_rot)
 
         self._roll_angle = degrees(roll_angle)
         self._pitch_angle = degrees(pitch_angle)
@@ -288,13 +286,10 @@ class Igor(object):
 
         mio = self._mobile_io
 
-        layout_dir = os.path.join(os.path.dirname(__file__), '..', 'layout')
-        success = mio.send_layout(layout_file=os.path.join(layout_dir, 'idle.json'))
-        if not success:
-            print("Error sending layout to Mobile IO!")
+        send_layout_until_acked(mio, IDLE_LAYOUT_FILE)
 
-        mio.set_button_output(3, 1)
-        mio.set_button_output(4, 0)
+        mio.set_button_output(START_BUTTON, 1)
+        mio.set_button_output(SOFT_SHUTDOWN_BUTTON, 0)
         mio.set_led_color('blue')
 
         if self._num_spins > 0:
@@ -326,13 +321,11 @@ class Igor(object):
         group.send_command(group_command)
 
         mio = self._mobile_io
-        success = mio.send_layout(layout_file=os.path.join(layout_dir, 'run.json'))
-        if not success:
-            print("Error sending layout to Mobile IO!")
+        send_layout_until_acked(mio, RUN_LAYOUT_FILE)
 
-        mio.set_button_output(3, 0)
-        mio.set_button_output(4, 1)
-        mio.set_axis_value(5, -1)
+        mio.set_button_output(START_BUTTON, 0)
+        mio.set_button_output(SOFT_SHUTDOWN_BUTTON, 1)
+        mio.set_axis_value(I_TERM_AXIS, -1)
         mio.set_led_color('green')
 
 
@@ -457,7 +450,6 @@ class Igor(object):
                                                      self._height_com, self._feedback_lean_angle_velocity,
                                                      self._mass, self._feedback_lean_angle)
 
-            #bc = False
             if bc:  # bc
                 leanP = self._config.lean_p
                 leanI = self._config.lean_i
@@ -466,7 +458,6 @@ class Igor(object):
                 l_wheel = self._group_command[0]
                 r_wheel = self._group_command[1]
 
-                #print(f'LeanAngle: {self._feedback_lean_angle}  |  LeanVel: {self._feedback_lean_angle_velocity}')
 
                 p_effort = (leanP * self._chassis.lean_angle_error) +\
                            (leanI * self._chassis.lean_angle_error_cumulative) +\
@@ -527,8 +518,6 @@ class Igor(object):
         duration = self._stop_time - self._start_time
         tics = float(self._num_spins)
         avg_frequency = tics / duration
-        #print('Ran for: {0} seconds.'.format(duration))
-        #print('Average processing frequency: {0} Hz'.format(avg_frequency))
 
         # Set the LED color strategy back to the default
         self._group_command.clear()
@@ -639,14 +628,14 @@ class Igor(object):
         model = hebi.robot_model.import_from_hrdf(os.path.join(hrdf_dir, 'tgorLeg.hrdf'))
         base_frame = np.eye(4, dtype=np.float64)
         base_frame[:3, 3] = [0.0, 0.15, 0.0]
-        base_frame[:3, :3] = math_utils.rotate_x(np.pi * -0.5)
+        base_frame[:3, :3] = rotation_x(np.pi * -0.5)
         model.base_frame = base_frame
         l_leg = Leg(value_lock, 'Left', [2, 3], robot_model=model)
 
         model = hebi.robot_model.import_from_hrdf(os.path.join(hrdf_dir, 'tgorLeg.hrdf'))
         base_frame = np.eye(4, dtype=np.float64)
         base_frame[:3, 3] = [0.0, -0.15, 0.0]
-        base_frame[:3, :3] = math_utils.rotate_x(np.pi * 0.5)
+        base_frame[:3, :3] = rotation_x(np.pi * 0.5)
         model.base_frame = base_frame
         r_leg = Leg(value_lock, 'Right', [4, 5], robot_model=model)
 
@@ -755,7 +744,7 @@ class Igor(object):
             self._mobile_io = self._config.get_controller()
 
             def idle_to_running(fbk: 'GroupFeedback'):
-                if self._config.controller_mapping.exit_idle_mode(fbk) == 1:
+                if fbk[0].io.b.get_int(START_BUTTON) == 1:
                     self._leave_idle_flag = True
 
             self._mobile_io._group.add_feedback_handler(idle_to_running)

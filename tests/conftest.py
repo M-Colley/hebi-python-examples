@@ -7,17 +7,26 @@ never look up (or command) real robots that may be on the same network.
 
 Only one ``hebi imitation`` process can run at a time (it binds UDP port
 16665), so each test starts a single process holding all the devices it needs.
+
+NOTE: tests that use ``imitation`` must never run at the same time as each other
+or as another copy of the suite (no pytest-xdist, no overlapping runs): it is
+like running two programs on the same robot. Running them one at a time (each
+test in its own pytest process) is the most reliable way to run them.
 """
 
 from __future__ import annotations
 
+import gc
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -79,6 +88,10 @@ def imitation(lookup):
 
     yield start
 
+    # Free the test's Groups while their modules still exist. Otherwise a later
+    # test's garbage collection releases them, which blocks for seconds once the
+    # imitation is gone (and can stall a control loop or input thread mid-test).
+    gc.collect()
     for proc in procs:
         proc.terminate()
         try:
@@ -99,6 +112,7 @@ class FakeMobileIO:
         self.position = [0.0, 0.0, 0.0]
         self.orientation = [1.0, 0.0, 0.0, 0.0]
         self.calls: list[tuple] = []
+        self.call_threads: list[str] = []  # thread name of each call in self.calls
 
     def press(self, **buttons):
         """Set button states, e.g. ``press(b1=1, b2=1)``; diffs are relative to the previous sample."""
@@ -122,6 +136,7 @@ class FakeMobileIO:
         # set_axis_label, set_snap, send_layout, add_text, ...: record and succeed
         def call(*args, **kwargs):
             self.calls.append((name, args))
+            self.call_threads.append(threading.current_thread().name)
             return True
 
         return call
@@ -130,3 +145,53 @@ class FakeMobileIO:
 @pytest.fixture
 def fake_mobile_io():
     return FakeMobileIO()
+
+
+class FakeHaptic:
+    """Stands in for ``hebi.experimental.HapticArm``: feedback freshness, pose, handle state, force commands.
+
+    The handle starts floating, with every button up and every axis at 0 V.
+    """
+
+    def __init__(self):
+        from hebi.experimental import ButtonState, HapticHandleState
+
+        self.fbk = [SimpleNamespace(receive_time=0)]  # μs, as one module's Feedback: the reader checks it for new feedback
+        self.position = np.zeros(3, dtype=np.float32)
+        self.orientation = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        up = ButtonState.UP
+        self.handle = HapticHandleState(True, up, up, up, up, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0)
+        self.forces = []
+        self.cleared = 0
+
+    def sample(self, h=None, xyz=None):
+        """A new feedback packet, optionally with a new handle state ``h`` and position ``xyz``."""
+        self.fbk[0].receive_time += 1000
+        if h is not None:
+            self.handle = h
+        if xyz is not None:
+            self.position = np.asarray(xyz, dtype=np.float32)
+
+    def get_handle_state(self):
+        return self.handle
+
+    def set_force_feedback(self, force, frame=None):
+        self.forces.append(np.array(force))
+
+    def clear_force_feedback(self):
+        self.cleared += 1
+
+
+@pytest.fixture
+def haptic():
+    return FakeHaptic()
+
+
+# Fixtures shared by the Tready test files
+
+
+@pytest.fixture
+def demo(monkeypatch, tmp_path):
+    from tready_support import ArmDemo
+
+    return ArmDemo(monkeypatch, tmp_path)

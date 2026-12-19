@@ -1,24 +1,22 @@
 from __future__ import annotations
 
+import time
+import typing
 from dataclasses import dataclass, field
 
+import hebi
 import numpy as np
+from hebi.arm import GroupManager
 from numpy.typing import NDArray
-
 from scipy.spatial.transform import Rotation as R
 
-import time
-
-import hebi
-from hebi.arm import GroupManager
-
-from .tready_utils import load_gains
-
-import typing
+from kits.common.gains import load_gains
+from kits.common.state_machine import Controller, ControllerState, wait_for_group
+from kits.common.utils import clear_led, rotation_from_wxyz, set_led_color
 
 if typing.TYPE_CHECKING:
-    from typing import Self, Callable
     from hebi._internal.group import Group
+    from hebi._internal.lookup import Lookup
 
 
 @dataclass
@@ -28,6 +26,7 @@ class TreadedBaseConfig:
 
     wheel_diameter: float  # m
     wheel_base: float  # m
+    flipper_home_pos: float  # rad
 
     torso_vel_scale: float = 1.0  # rad/s
     torso_torque_scale: float = 2.5  # Nm
@@ -46,6 +45,7 @@ class TreadedBaseConfig:
             gains_file=cfg.gains["default"],
             wheel_diameter=cfg.user_data["wheel_diameter"],
             wheel_base=cfg.user_data["wheel_base"],
+            flipper_home_pos=cfg.user_data["flipper_home_position"],
             torso_torque_scale=cfg.user_data["torso_torque_scale"],
             torque_mode_max=cfg.user_data["torque_mode_max"],
         )
@@ -77,7 +77,6 @@ class TreadedBaseConfig:
             / self.wheel_diameter
         )
 
-    flipper_home_pos: float = np.pi / 2  # rad
     flipper_flat_pos: float = np.pi / 4  # rad
     flipper_rear_pos: NDArray[np.float64] = field(
         default_factory=lambda: np.array([-np.pi / 4, -np.pi / 4, 6.5 * np.pi / 4, 6.5 * np.pi / 4])
@@ -94,121 +93,57 @@ class TreadedBaseConfig:
         return np.clip(flipper_vel, -self.flipper_max_vel, self.flipper_max_vel)
 
 
+@dataclass
 class ChassisVelocity:
-    def __init__(self, x: float = 0, rz: float = 0):
-        self.x = x
-        self.rz = rz
+    """A treaded chassis velocity: forward speed (x) and turn rate (rz)."""
 
-    def __repr__(self) -> str:
-        return f"ChassisVelocity(x={self.x}, rz={self.rz})"
+    x: float = 0
+    rz: float = 0
 
 
 @dataclass
 class TreadyInputs:
-    quit: bool = False
     home: bool = False
     base_motion: ChassisVelocity = field(default_factory=ChassisVelocity)
     flippers: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
     align_flippers: bool = False
     torque_mode: bool = False
-    torque_toggle: bool = False
     deploy: bool = False
     deploy_safe: bool = True
     stow: bool = False
     stow_safe: bool = True
-    payload_deployed: bool = False
     override_startup: bool = False
     allow_startup: bool = True
     flatten_flippers: bool = False
     drive_safe: bool = True
     rear_up: bool = False
 
-    def __repr__(self) -> str:
-        return (
-            f"TreadyInputs(home={self.home}, base_motion={self.base_motion}, flippers={self.flippers}, align_flippers={self.align_flippers}, "
-            f"torque_mode={self.torque_mode}, torque_toggle={self.torque_toggle}, deploy={self.deploy}, deploy_safe={self.deploy_safe}, "
-            f"stow={self.stow} stow_safe={self.stow_safe}, payload_deployed={self.payload_deployed}, override_startup={self.override_startup}, "
-            f"allow_startup={self.allow_startup}, flatten_flippers={self.flatten_flippers}, drive_safe={self.drive_safe}, rear_up={self.rear_up})"
-        )
 
-
-@dataclass
-class ControllerState:
-    controller: TreadedBaseController
-
-    def can_transition_to(self, state: ControllerState) -> bool:
-        return True
-
-    def can_transition_from(self, state: ControllerState) -> bool:
-        return True
-
-    def resume_state(self) -> ControllerState:
-        """State to return to after a disconnect or E-stop interrupts this one. Interrupted moves are not restarted."""
-        return self
-
-    def on_enter(self, from_state: ControllerState, **kwargs): ...
-
-    def update(self, **kwargs): ...
-
-    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs): ...
-
-    def on_exit(self, to_state: ControllerState, **kwargs): ...
-
-
-@dataclass
-class TreadyDisconnectedState(ControllerState):
-    def on_enter(self, from_state: ControllerState, **kwargs):
-        self.controller.base.set_color("blue")
-        self.prev_state = from_state.resume_state()
-        flipper_pos = self.controller.base.flipper_fbk.position_command
-        if np.any(np.isnan(flipper_pos)):
-            flipper_pos = self.controller.base.flipper_fbk.position
-
-        self.controller.base.set_flipper_trajectory(0.2, flipper_pos)
-        self.controller.base.set_chassis_vel_trajectory(0.2, np.zeros(3))
-
-    def resume_state(self) -> ControllerState:
-        return self.prev_state
-
-    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs):
-        print(self.controller.namespace + "Controller reconnected, demo continued.")
-        # Return to the interrupted state without re-running its on_enter (which would restart e.g. homing)
-        controller = self.controller
-        controller.base.clear_color()
-        for handler in controller._transition_handlers:
-            handler(controller, self.prev_state)
-        controller.state = self.prev_state
-
-
-@dataclass
-class TreadyEStopState(ControllerState):
-    def on_enter(self, from_state: ControllerState, **kwargs):
+@dataclass(eq=False)
+class TreadyEStopState(ControllerState["TreadedBaseController"]):
+    # Drop all motion targets: a flipper target held through the M-stop would
+    # be driven to on release. On recovery, teleop restarts velocity control
+    # from measured positions.
+    def on_enter(self, from_state, **kwargs):
         self.controller.base.set_color("yellow")
-        self.prev_state = from_state.resume_state()
-        # Drop all targets: modules would drive back to a held position when the M-stop is released
-        self.controller.base.flipper_traj = None
-        self.controller.base.chassis_traj = None
-        self.controller.base.user_flipper_torque[:] = np.nan
-
-        return super().on_enter(from_state, **kwargs)
-
-    def resume_state(self) -> ControllerState:
-        return self.prev_state
-
-    def update(self, **kwargs):
-        if not self.controller.base.m_stopped:
-            print(self.controller.namespace + "Emergency Stop Released")
-            self.controller.transition_to(self.prev_state)
+        self.controller.base.clear_motion()
 
 
-@dataclass
-class TreadyExitState(ControllerState):
-    def on_enter(self, from_state: ControllerState, **kwargs):
+@dataclass(eq=False)
+class TreadyExitState(ControllerState["TreadedBaseController"]):
+    # Runs before Controller.stop() joins the control thread, so it must not
+    # call base.stop() itself.
+    def on_enter(self, from_state, **kwargs):
         self.controller.base.set_color("red")
-        self.controller.base.stop()
+        self.controller.base.hold_motion()
 
 
-class TreadedBaseController:
+class TreadedBaseController(Controller["TreadedBase", TreadyInputs]):
+    """State machine for a treaded base. States live in ``treaded_base.py``.
+
+    Call ``start()`` after registering handlers; nothing runs before that.
+    """
+
     def __init__(
         self,
         base: TreadedBase,
@@ -217,112 +152,44 @@ class TreadedBaseController:
         exit_state: type[ControllerState],
         flipper_vel_scale=1.0,
         max_base_speed=0.25,
+        *,
+        name: str = "Base",
+        input_timeout: float | None = 1.0,
     ):
-
-        self.base = base
-        self.state = starting_state(self)
-        self.fault_state = fault_state
-        self.exit_state = exit_state
-
-        self.namespace = ""
-        # self._executer = futures.ThreadPoolExecutor(max_workers=1)
+        super().__init__(base, starting_state, fault_state, exit_state, input_timeout=input_timeout, name=name)
 
         self.flipper_vel_scale = flipper_vel_scale
         self.max_base_speed = max_base_speed
 
-        self.last_cmd_t = time.time()
-
-        self.payload_deploy_safe = False
-        self.payload_stow_safe = True
-
-        self._transition_handlers: list[Callable[[Self, ControllerState], None]] = []
-        self._update_handlers: list[Callable[[Self, ControllerState], None]] = []
-
-        self.base.set_on_update_callback(self.on_base_update)
-        self.base.set_on_failed_update_callback(self.on_packet_loss)
-
-    def start(self):
-        """Start the base's control thread. Call after registering handlers and finding all other hardware."""
-        self.last_cmd_t = time.time()
-        if not self.base.running:
-            self.base.start()
-
-        # Starting the base waits for the first feedback; don't count that wait as time without input
-        self.last_cmd_t = time.time()
-
     @property
-    def running(self):
-        return not isinstance(self.state, self.exit_state)
+    def base(self) -> TreadedBase:
+        return self.manager
 
     @property
     def max_chassis_rotation_vel(self):
         return self.max_base_speed / (self.base.config.wheel_base / 2)  # rad/s
 
-    def receive_inputs(self, input: TreadyInputs):
-        # The state machine also runs on the base's thread; don't run it from two threads at once
-        with self.base.lock:
-            t_now = time.time()
-            self.last_cmd_t = t_now
-            self.state.receive_inputs(t_now, input)
+    def drive(self, tready_input: TreadyInputs):
+        """Command chassis velocity from the joystick, or ramp to a stop if driving is unsafe."""
+        if tready_input.drive_safe:
+            chassis_vels: NDArray[np.float64] = np.array(
+                [
+                    self.max_base_speed * tready_input.base_motion.x,
+                    0,
+                    self.max_chassis_rotation_vel * tready_input.base_motion.rz,
+                ],
+                dtype=np.float64,
+            )
+            duration = self.base.chassis_ramp_time
+        else:
+            chassis_vels = np.zeros(3)
+            duration = 0.2
 
-    def transition_to(self, new_state: ControllerState, **kwargs):
-        if not new_state.can_transition_from(self.state):
-            return False
-        elif not self.state.can_transition_to(new_state):
-            return False
-        elif isinstance(self.state, type(new_state)):
-            return True
+        self.base.set_chassis_vel_trajectory(duration, chassis_vels)
 
-        print(f'{self.namespace} Transition {type(self.state)} -> {type(new_state)}')
-        self.state.on_exit(to_state=new_state, **kwargs)
-        new_state.on_enter(from_state=self.state, **kwargs)
-
-        for handler in self._transition_handlers:
-            handler(self, new_state)
-        # This goes after the handlers, so they can use the "before" state also
-        self.state = new_state
-
-        return True
-
-    def clear_leds(self):
-        self.base.pending_command.led.color = 'transparent'
-
-    def wait_for_shutdown(self, timeout_s):
-        self.base.stop()
-        time.sleep(timeout_s)
-
-        if self.base.running:
-            print("Warning: base did not shutdown cleanly")
-
-    def start_logging(self):
-        self.base.group.start_log("logs", mkdirs=True)
-
-    def cycle_log(self):
-        self.base.group.stop_log()
-        self.base.group.start_log("logs", mkdirs=True)
-
-    def on_packet_loss(self):
-        print('WARNING: Failed to get next feedback!!!')
-
-    def on_base_update(self):
-        if isinstance(self.state, self.exit_state):
-            return True
-
-        if self.base.m_stopped:
-            if not isinstance(self.state, self.fault_state):
-                self.transition_to(self.fault_state(self))
-            return True
-
-        # Transition to disconnected if no mobile update recieved
-        if not isinstance(self.state, TreadyDisconnectedState):
-            if (time.time() - self.last_cmd_t) > 1.0:
-                self.transition_to(TreadyDisconnectedState(self))
-                return True
-
-        self.state.update()
-        for handler in self._update_handlers:
-            handler(self, self.state)
-        return True
+    def on_disconnect(self):
+        self.base.set_color("blue")
+        self.base.hold_motion()
 
 
 class TreadedBase(GroupManager):
@@ -370,11 +237,10 @@ class TreadedBase(GroupManager):
         load_gains(group, self.config.gains_file)
 
     @classmethod
-    def from_config(cls, cfg: hebi.config.HebiConfig):
-        lookup = hebi.Lookup()
-        # Create base group
-        while (base_group := lookup.get_group_from_names(cfg.families, cfg.names, timeout_ms=1000)) is None:
-            print(f"Looking for {cfg.families[0]} modules...")
+    def from_config(cls, cfg: hebi.config.HebiConfig, lookup: Lookup | None = None):
+        if lookup is None:
+            lookup = hebi.Lookup()
+        base_group = wait_for_group(lookup, cfg.families, cfg.names)
 
         assert cfg.user_data is not None
 
@@ -387,15 +253,11 @@ class TreadedBase(GroupManager):
 
     @property
     def has_active_base_trajectory(self):
-        if self.chassis_traj is not None and self._last_time < self.chassis_traj.end_time:
-            return True
-        return False
+        return self.chassis_traj is not None and self._last_time < self.chassis_traj.end_time
 
     @property
     def has_active_flipper_trajectory(self):
-        if self.flipper_traj is not None and self._last_time < self.flipper_traj.end_time:
-            return True
-        return False
+        return self.flipper_traj is not None and self._last_time < self.flipper_traj.end_time
 
     @property
     def has_active_trajectory(self):
@@ -411,18 +273,16 @@ class TreadedBase(GroupManager):
         # Use Pose estimate of a single flipper actuator in Tready to get the body Pose estimate
         pos = self.last_feedback.position
         position = []
-        for idx in range(0, 4):
+        for idx in range(4):
             position.append(pos[idx + 4])
             position.append(pos[idx])
 
         frames = self.robot_model.get_forward_kinematics_mat("com", position)
         track_rot_mat = frames[10, :3, :3]
 
-        quat = self.last_feedback.orientation[1]
-        if np.any(np.isnan(quat)):  # no IMU orientation yet: report level
+        rot_mat_tready = rotation_from_wxyz(self.last_feedback.orientation[1])
+        if np.any(np.isnan(rot_mat_tready)):  # no valid IMU orientation yet: report level
             return np.zeros(3)
-        q_track = np.array([quat[1], quat[2], quat[3], quat[0]])
-        rot_mat_tready = R.from_quat(q_track).as_matrix()
         rot_mat_tready = rot_mat_tready @ track_rot_mat.T
 
         # convert to euler
@@ -498,11 +358,29 @@ class TreadedBase(GroupManager):
 
         return res
 
+    def clear_motion(self):
+        """Drop flipper and chassis trajectories and flipper torques; the next update commands zero velocity."""
+        self.flipper_traj = None
+        self.chassis_traj = None
+        self.user_flipper_torque[:] = np.nan
+
+    def hold_motion(self, ramp_time: float = 0.2):
+        """Ramp the chassis to a stop and hold the flippers where they are."""
+        flipper_pos = self.flipper_fbk.position_command
+        if np.any(np.isnan(flipper_pos)):
+            flipper_pos = self.flipper_fbk.position
+        self.set_flipper_trajectory(ramp_time, flipper_pos)
+        self.set_chassis_vel_trajectory(ramp_time, np.zeros(3))
+
     def set_flipper_torque(self, e: NDArray[np.float64]):
         self.flipper_traj = None
         self.user_flipper_torque = e
 
-    def set_flipper_trajectory(self, ramp_time: float, p=np.full(4, np.nan), v=np.zeros(4)):
+    def set_flipper_trajectory(self, ramp_time: float, p=None, v=None):
+        if p is None:
+            p = np.full(4, np.nan)
+        if v is None:
+            v = np.zeros(4)
 
         t_now = time.time()
         if self.flipper_traj is not None:
@@ -589,11 +467,259 @@ class TreadedBase(GroupManager):
         self.robot_model = hebi.robot_model.import_from_hrdf(hrdf_file)
 
     def set_color(self, color: hebi.Color | str):
-        color_cmd = hebi.GroupCommand(self.group.size)
-        color_cmd.led.color = color
-        self.group.send_command(color_cmd)
+        set_led_color(self.group, color)
 
     def clear_color(self):
-        color_cmd = hebi.GroupCommand(self.group.size)
-        color_cmd.led.color = hebi.Color(0, 0, 0, 0)
-        self.group.send_command(color_cmd)
+        clear_led(self.group)
+
+
+class _ResumeToTeleop:
+    """Mixin: after a disconnect or fault, resume in teleop instead of restarting this state's motion."""
+
+    controller: TreadedBaseController
+
+    def resume_state(self):
+        return TreadyTeleopState(self.controller)
+
+
+@dataclass(eq=False)
+class TreadyInitialState(ControllerState):
+    def update(self, **kwargs):
+        # On first loop move to startup
+        return TreadyStartupState(self.controller)
+
+
+@dataclass(eq=False)
+class TreadyStartupState(ControllerState):
+    def resume_state(self):
+        return TreadyStartupState(self.controller)
+
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.unlocked_flippers: list[int] = []
+        if any(self.controller.base.flipper_wound):
+            self.allow_payload_startup = False
+            for i in range(4):
+                if self.controller.base.flipper_wound[i]:
+                    self.unlocked_flippers.append(i)
+        else:
+            self.allow_payload_startup = True
+
+    def update(self, **kwargs):
+        if len(self.unlocked_flippers) == 0:
+            self.allow_payload_startup = True
+
+        if not self.allow_payload_startup:
+            self.controller.base.unlock_flippers(self.unlocked_flippers)
+
+        return self.take_request()
+
+    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs):
+        # Transition to teleop when startup complete
+        if tready_input.override_startup:
+            self.allow_payload_startup = True
+
+        if self.allow_payload_startup and tready_input.allow_startup:
+            self.request(TreadyTeleopState(self.controller))
+
+
+@dataclass(eq=False)
+class TreadyHomingState(_ResumeToTeleop, ControllerState):
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.controller.base.home()
+
+    def update(self, **kwargs):
+        if not self.controller.base.has_active_flipper_trajectory:
+            return TreadyTeleopState(self.controller)
+        return None
+
+
+@dataclass(eq=False)
+class TreadyFlatteningState(_ResumeToTeleop, ControllerState):
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.controller.base.flatten_flippers()
+
+    def update(self, **kwargs):
+        if not self.controller.base.has_active_flipper_trajectory:
+            return TreadyTeleopState(self.controller)
+        return None
+
+
+@dataclass(eq=False)
+class TreadyRearingState(_ResumeToTeleop, ControllerState):
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.controller.base.rear_up()
+
+    def update(self, **kwargs):
+        if not self.controller.base.has_active_flipper_trajectory:
+            return TreadyTeleopState(self.controller)
+        return None
+
+
+@dataclass(eq=False)
+class TreadyDeployingState(ControllerState):
+    """Stop the chassis so a payload can deploy. Payload coupling lives in the demo (it reads this state)."""
+
+    def resume_state(self):
+        return TreadyDeployingState(self.controller)
+
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.controller.base.deploy()
+
+    def update(self, **kwargs):
+        if not self.controller.base.has_active_trajectory:
+            return TreadyDeployedState(self.controller)
+        return None
+
+
+@dataclass(eq=False)
+class TreadyDeployedState(ControllerState):
+    """Payload deployed. Driving is allowed only while the payload says it's safe (``drive_safe``)."""
+
+    def resume_state(self):
+        return TreadyDeployedState(self.controller)
+
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.clear_color()
+
+    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs):
+        if self.has_request:
+            return
+        if tready_input.stow:
+            self.request(TreadyStowingState(self.controller))
+            return
+
+        self.controller.drive(tready_input)
+
+
+@dataclass(eq=False)
+class TreadyStowingState(ControllerState):
+    """Hold still until the payload reports it is stowed (``stow_safe``)."""
+
+    def resume_state(self):
+        return TreadyStowingState(self.controller)
+
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.controller.base.hold_motion()
+
+    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs):
+        if tready_input.stow_safe:
+            self.request(TreadyTeleopState(self.controller))
+
+
+@dataclass(eq=False)
+class TreadyAligningState(_ResumeToTeleop, ControllerState):
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.set_color("magenta")
+        self.controller.base.align_flippers()
+
+    def update(self, **kwargs):
+        if not self.controller.base.has_active_flipper_trajectory:
+            return TreadyTeleopState(self.controller)
+        return None
+
+
+@dataclass(eq=False)
+class TreadyTeleopState(_ResumeToTeleop, ControllerState):
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.controller.base.clear_color()
+
+    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs):
+        if self.has_request:
+            return
+
+        # IDK why but sometimes this happens
+        if not tready_input.allow_startup:
+            print("How did this happen")
+            self.request(TreadyStartupState(self.controller))
+            return
+
+        # Flipper Control
+        flipper_vels = -self.controller.base.flipper_sign * tready_input.flippers * self.controller.flipper_vel_scale
+        self.controller.base.set_flipper_trajectory(self.controller.base.flipper_ramp_time, v=flipper_vels)
+
+        if tready_input.torque_mode:
+            self.request(TreadyCompliantFlippersState(self.controller))
+        # Check for home button
+        elif tready_input.home:
+            self.request(TreadyHomingState(self.controller))
+        # Check for flipper alignment
+        elif tready_input.align_flippers:
+            self.request(TreadyAligningState(self.controller))
+        # Check for flipper flatten
+        elif tready_input.flatten_flippers:
+            self.request(TreadyFlatteningState(self.controller))
+        # Check for rear up
+        elif tready_input.rear_up:
+            self.request(TreadyRearingState(self.controller))
+        # Check for deployment
+        elif tready_input.deploy:
+            self.request(TreadyDeployingState(self.controller))
+        else:
+            self.controller.drive(tready_input)
+
+
+@dataclass(eq=False)
+class TreadyCompliantFlippersState(_ResumeToTeleop, ControllerState):
+    def on_enter(self, from_state: ControllerState, **kwargs):
+        self.torque_start_time = time.time()
+        self.torque_labels = [
+            "Max\nEff:",
+            "Torque\nAngle:",
+            "Roll:",
+            "Pitch:",
+        ]
+
+    def receive_inputs(self, t_now: float, tready_input: TreadyInputs, **kwargs):
+        if self.has_request:
+            return
+        if not tready_input.torque_mode:
+            self.request(TreadyTeleopState(self.controller))
+            return
+
+        torque_slider = (tready_input.flippers[0] + 1) / 2
+        angle_slider = (tready_input.flippers[1] + 1) / 2
+        roll_slider = (tready_input.flippers[2] + 1) / 2
+        pitch_slider = (tready_input.flippers[3] + 1) / 2
+
+        config = self.controller.base.config
+
+        torque_max = config.torque_mode_max * torque_slider
+
+        target_flipper_angle = angle_slider * 2 * config.torque_angle_offset
+        roll_angle, pitch_angle, _ = self.controller.base.pose
+
+        roll_err = roll_angle
+        pitch_err = pitch_angle
+
+        roll_p_gain = config.torso_torque_scale * roll_slider
+        pitch_p_gain = config.torso_torque_scale * pitch_slider
+
+        signs = np.empty((4, 2))
+        signs[:, 0] = [0, -1, 0, 1] if roll_err > 0 else [-1, 0, 1, 0]
+        signs[:, 1] = [1, -1, 0, 0] if pitch_err > 0 else [0, 0, 1, -1]
+
+        leveling_torque = (signs @ np.array([roll_p_gain * roll_err, pitch_p_gain * pitch_err])).flatten()
+
+        flipper_angle_error = self.controller.base.flipper_sign * target_flipper_angle - self.controller.base.flipper_fbk.position
+        flipper_efforts = torque_max * np.tanh(flipper_angle_error) + leveling_torque
+        flipper_efforts *= min(
+            (t_now - self.torque_start_time) / config.torque_ramp_time,
+            1,
+        )
+
+        self.controller.base.set_flipper_torque(flipper_efforts)
+
+        self.torque_labels = [
+            f"Max\nEff:\n{np.round(torque_max, 2)}",
+            f"Torque\nAngle:\n{np.round(target_flipper_angle, 2)}",
+            f"Roll:\n{np.round(roll_slider)}",
+            f"Pitch:\n{np.round(pitch_slider)}",
+        ]
+
+        self.controller.drive(tready_input)

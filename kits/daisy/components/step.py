@@ -165,14 +165,11 @@ class Step:
         return False
 
     def compute_state(self, t, angles, vels, accels):
-        num_joints = Leg.joint_count
-
         p, v, a = self._trajectory.get_state(t - self._start_time)
         np.copyto(angles, p)
         np.copyto(vels, v)
 
         # Note: `accels` is not used in C++ code, so we don't use it here for now.
-        #np.copyto(accels, a)
 
     @property
     def start_time(self):

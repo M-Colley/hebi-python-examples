@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 
+import argparse
+import os
+from dataclasses import dataclass
+from time import sleep, time
+
 import hebi
 import numpy as np
-from time import sleep, time
-import hebi
+from hebi.arm import GroupManager
 from hebi.util import create_mobile_io
 
 
+@dataclass
 class ChassisVelocity:
-    def __init__(self, x: float = 0, y: float = 0, rz: float = 0):
-        self.x = x
-        self.y = y
-        self.rz = rz
+    """A chassis velocity: forward (x), sideways (y) and turn rate (rz)."""
 
-    def __repr__(self) -> str:
-        return f"ChassisVelocity(x={self.x}, y={self.y}, rz={self.rz})"
+    x: float = 0
+    y: float = 0
+    rz: float = 0
 
 
 def load_gains(group, gains_file):
@@ -33,15 +36,21 @@ def load_gains(group, gains_file):
         sleep(0.1)
 
 
-class OmniBase:
+class OmniBase(GroupManager):
+    """A three-wheel omni base, driven by chassis velocity trajectories.
+
+    ``start()`` runs a thread that, each feedback cycle, turns the current
+    trajectory into wheel velocities and sends them (see
+    ``hebi.arm.GroupManager``). Without a trajectory the wheels are commanded
+    to stop, and ``stop()`` stops them once the thread has ended.
+    """
+
     WHEEL_RADIUS = 0.0762  # m
     BASE_RADIUS = 0.220  # m (center of omni to origin of base)
 
     def __init__(self, group):
-        self.group = group
-        self.base_command = hebi.GroupCommand(group.size)
-        self.base_feedback = hebi.GroupFeedback(group.size)
-        self.trajectory = None
+        super().__init__(time, group)
+        self.chassis_traj = None
         self.color = hebi.Color(0, 0, 0)
 
         self.vels_base_to_wheel = self._build_jacobian(
@@ -62,47 +71,66 @@ class OmniBase:
         vels_base_to_wheel /= wheel_radius
         return vels_base_to_wheel
 
-    def update(self, t_now):
-        if not self.group.get_next_feedback(reuse_fbk=self.base_feedback):
+    def _inner_update(self, t):
+        if not super()._inner_update(t):
             return False
 
-        if self.trajectory:
-            p, v, _ = self.trajectory.get_state(t_now)
-            theta = p[2]
+        command = self.pending_command
+        command.effort = np.nan
+        if self.chassis_traj is None:
+            command.velocity = 0.0
+            return True
 
-            world_to_local_rot = np.zeros((3, 3))
-            world_to_local_rot[0, 0] = np.cos(theta)
-            world_to_local_rot[1, 1] = np.cos(theta)
-            world_to_local_rot[0, 1] = -np.sin(theta)
-            world_to_local_rot[1, 0] = np.sin(theta)
-            world_to_local_rot[2, 2] = 1.0
+        p, v, _ = self.chassis_traj.get_state(t)
+        theta = p[2]
 
-            v_local = world_to_local_rot @ v
-            # self.base_command.position = self.start_wheel_pos + p
-            self.base_command.velocity = self.vels_base_to_wheel @ v_local
-            self.base_command.led.color = self.color
-            # print(f"P: {p}")
-            # print(f"V: {v}")
+        world_to_local_rot = np.zeros((3, 3))
+        world_to_local_rot[0, 0] = np.cos(theta)
+        world_to_local_rot[1, 1] = np.cos(theta)
+        world_to_local_rot[0, 1] = -np.sin(theta)
+        world_to_local_rot[1, 0] = np.sin(theta)
+        world_to_local_rot[2, 2] = 1.0
 
-    def send(self):
-        self.group.send_command(self.base_command)
+        v_local = world_to_local_rot @ v
+        command.velocity = self.vels_base_to_wheel @ v_local
+        command.led.color = self.color
+        return True
+
+    def stop(self):
+        """Stop the thread, then command the wheels to stop.
+
+        The thread's last command may still have been moving the base.
+        """
+        log_file = super().stop()
+        stop_command = hebi.GroupCommand(self.size)
+        stop_command.velocity = 0.0
+        self.group.send_command(stop_command)
+        return log_file
+
+    def clear_motion(self):
+        """Drop the trajectory: the next update commands the wheels to stop."""
+        with self.lock:
+            self.chassis_traj = None
 
     def build_smooth_velocity_trajectory(self, dx, dy, dtheta, t_now):
+        """Ramp to the chassis velocity ``(dx, dy, dtheta)``, then back to a stop
+        1.2 s after ``t_now`` unless a newer trajectory replaces this one."""
         times = np.array([0, 0.15, 0.9, 1.2])
 
-        cmd_vels = np.zeros(3)
-        if self.trajectory is not None:
-            _, cmd_vels, _ = self.trajectory.get_state(t_now)
+        with self.lock:
+            cmd_vels = np.zeros(3)
+            if self.chassis_traj is not None:
+                _, cmd_vels, _ = self.chassis_traj.get_state(t_now)
 
-        target_vel = np.array([dx, dy, dtheta])
+            target_vel = np.array([dx, dy, dtheta])
 
-        velocities = np.empty((3, 4))
-        velocities[:, 0] = cmd_vels
-        velocities[:, 1] = target_vel
-        velocities[:, 2] = target_vel
-        velocities[:, 3] = 0.0
+            velocities = np.empty((3, 4))
+            velocities[:, 0] = cmd_vels
+            velocities[:, 1] = target_vel
+            velocities[:, 2] = target_vel
+            velocities[:, 3] = 0.0
 
-        self.build_velocity_trajectory(t_now + times, velocities)
+            self.build_velocity_trajectory(t_now + times, velocities)
 
     def build_velocity_trajectory(self, times, velocities):
 
@@ -112,16 +140,27 @@ class OmniBase:
 
         a = np.zeros((3, 4))
 
-        self.trajectory = hebi.trajectory.create_trajectory(times, p, velocities, a)
+        with self.lock:
+            self.chassis_traj = hebi.trajectory.create_trajectory(times, p, velocities, a)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Drive an omni base with a Mobile IO")
+    config_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "examples")
+    parser.add_argument("config", help=f"Base config: a path, or a file name in {config_dir}, e.g. ex_holonomic_omni.cfg.yaml")
+    args = parser.parse_args()
+    config_path = args.config if os.path.exists(args.config) else os.path.join(config_dir, args.config)
+    if not os.path.exists(config_path):
+        parser.error(f"No config file '{args.config}' (looked in {config_dir})")
+    cfg = hebi.config.load_config(config_path)
+    user_data = cfg.user_data or {}
+
     lookup = hebi.Lookup()
     sleep(2)
 
     # Base setup
-    base_family = "HEBI"
-    module_names = ["W1", "W2", "W3"]
+    base_family = cfg.families[0]
+    module_names = cfg.names
 
     # Create group
     group = lookup.get_group_from_names([base_family], module_names)
@@ -129,22 +168,20 @@ if __name__ == "__main__":
         raise RuntimeError(
             f"Could not find OmniBase modules: {module_names} in family '{base_family}'"
         )
-    load_gains(group, "gains/omni_base.xml")
+    load_gains(group, cfg.gains["omni_wheels"])
 
     base = OmniBase(group)
 
     # mobileIO setup
-    phone_name = "mobileIO"
-
-    print("Waiting for Mobile IO device to come online...")
-    m = create_mobile_io(lookup, base_family, phone_name)
-    if m is None:
-        raise RuntimeError("Could not find Mobile IO device")
+    mio_family = user_data.get("controller_family", cfg.families[0])
+    mio_name = user_data.get("controller_name", "mobileIO")
+    print("Looking for mobileIO device...")
+    while (m := create_mobile_io(lookup, mio_family, mio_name)) is None:
+        print(f"Waiting for mobileIO device '{mio_family}/{mio_name}' to come online...")
+        sleep(1)
+    print("mobileIO device found.")
     m.set_led_color("blue")
     m.update()
-
-    # Demo Variables
-    abort_flag = False
 
     # Print Instructions
     instructions = "B8 - Quit"
@@ -156,23 +193,25 @@ if __name__ == "__main__":
     ## Main Control Loop ##
     #######################
 
-    while not abort_flag:
-        base.update(time())
+    # The base's own thread sends the wheel commands
+    base.start()
+    try:
+        while True:
+            if not m.update():
+                print("Failed to get feedback from MobileIO")
+                continue
 
-        if not m.update():
-            print("Failed to get feedback from MobileIO")
-            continue
+            # B8 - Quit
+            if m.get_button_diff(8) == 1:  # "ToOn"
+                # Reset text & color, and quit
+                m.clear_text()
+                m.set_led_color("transparent")
+                break
 
-        # B8 - Quit
-        if m.get_button_diff(8) == 1:  # "ToOn"
-            # Reset text & color, and quit
-            m.clear_text()
-            m.set_led_color("transparent")
-            abort_flag = True
-            break
+            dtheta = pow(m.get_axis_state(1), 3) * 2.0
+            dx = pow(m.get_axis_state(8), 3)
+            dy = pow(m.get_axis_state(7), 3)
 
-        dtheta = pow(m.get_axis_state(1), 3) * 2.0
-        dx = pow(m.get_axis_state(8), 3)
-        dy = pow(m.get_axis_state(7), 3)
-
-        base.build_smooth_velocity_trajectory(dx, dy, dtheta, time())
+            base.build_smooth_velocity_trajectory(dx, dy, dtheta, time())
+    finally:
+        base.stop()

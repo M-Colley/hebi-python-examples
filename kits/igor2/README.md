@@ -19,11 +19,11 @@ Simply run the `igor2_demo.py` file located at `kits/igor2`. You can run this in
 python3 igor2_demo.py
 ```
 
-**Note:** By default, the demo will look for a Mobile IO device with family `T-gor` and name `mobileIO`. This is configurable by changing the relevant fields in the `resources/config.yml` file, or creating your own config file and changing the file referenced in `igor2_demo.py`.
+**Note:** By default, the demo will look for a Mobile IO device in Igor's family (`T-gor`) named `mobileIO`. To use another, set `mobile_io_family` and `mobile_io_name` in the `resources/config.yml` file, or creating your own config file and changing the file referenced in `igor2_demo.py`.
 
 ## Controls
 
-The demo provides default mappings for the MobileIO controller. You can modify them, if needed, by editing the `components/configuration.py` file directly and also updating the `layout/run.json` and `layout/idle.json` MobileIO layout configuration files.
+The demo sends the MobileIO layouts in [layout/idle.json](layout/idle.json) and [layout/run.json](layout/run.json). To change the controls, edit those files and the channel numbers at the top of [components/joystick_interface.py](components/joystick_interface.py).
 
 The exact layout of the application may appear slightly different on your device than what is shown, but the behavior should match:
 ![mobile io igor](resources/mobile_io_igor.jpg)

@@ -3,7 +3,7 @@ import numpy as np
 from numpy import float32, float64
 from numpy.linalg import solve, LinAlgError
 from hebi.robot_model import endeffector_position_objective
-from util.math_utils import rotate_x, rotate_y, rotate_z
+from kits.common.utils import rotation_x, rotation_y, rotation_z
 
 
 class Leg:
@@ -53,7 +53,7 @@ class Leg:
 
         # Set base frame for kinematic body
         base_frame = np.identity(4, dtype=float64)
-        base_frame[0:3, 0:3] = rotate_z(angle)
+        base_frame[0:3, 0:3] = rotation_z(angle)
         base_frame[0:3, 3] = base_frame[0:3, 0:3] @ [distance, 0.0, 0.0]
         kin.base_frame = base_frame
 
@@ -140,7 +140,7 @@ class Leg:
             try:
                 # Note: C++ uses column pivoted householder QR to solve here. Not sure if the additional precision is necessary
                 velocities = np.array(solve(jacobian_ee[0:3, :], self._stance_vel_xyz), dtype=float32)
-            except LinAlgError as lin:
+            except LinAlgError:
                 velocities = np.zeros(Leg.joint_count, dtype=float32)
 
         return angles, velocities
@@ -198,7 +198,7 @@ class Leg:
             try:
                 # Note: C++ uses column pivoted householder QR to solve here. Not sure if the additional precision is necessary
                 self._commanded_velocities[:] = solve(jacobian_ee[0:3, :], self._stance_vel_xyz)
-            except LinAlgError as lin:
+            except LinAlgError:
                 self._commanded_velocities.fill(0.0)
 
         self._on_state_computed(angles, self._commanded_velocities, self._commanded_efforts, self)
@@ -213,14 +213,14 @@ class Leg:
 
         # FIXME: Cut down on allocations here
         self._cmd_stance_xyz += translation_vel * dt
-        self._cmd_stance_xyz[:] = rotate_z(rotate_vel[2] * dt) @ rotate_y(rotate_vel[1] * dt) @ rotate_x(rotate_vel[0] * dt) @ self._cmd_stance_xyz
+        self._cmd_stance_xyz[:] = rotation_z(rotate_vel[2] * dt) @ rotation_y(rotate_vel[1] * dt) @ rotation_x(rotate_vel[0] * dt) @ self._cmd_stance_xyz
 
         self._kinematics.get_end_effector(self._feedback_view.position, self._ee_frame)
         np.copyto(self._fbk_stance_xyz, self._ee_frame[0:3, 3])
 
         # Update home stance to match the current z height
         self._level_home_stance_xyz[2] += translation_vel[2] * dt
-        self._home_stance_xyz[:] = rotate_x(0.2 * translation_vel[1]) @ rotate_y(-0.2 * translation_vel[0]) @ self._level_home_stance_xyz
+        self._home_stance_xyz[:] = rotation_x(0.2 * translation_vel[1]) @ rotation_y(-0.2 * translation_vel[0]) @ self._level_home_stance_xyz
 
     def start_step(self, t):
         self._step.reset(t, self)
